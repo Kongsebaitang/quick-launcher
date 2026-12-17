@@ -59,7 +59,7 @@ from tkinter import ttk, filedialog, messagebox
 
 APP_NAME = "一键启动器"
 APP_SUB = "QUICK LAUNCHER"
-APP_VERSION = "3.5"
+APP_VERSION = "3.6.1"
 BODY_PT = 9.5          # 正文基准字号（pt），粗体
 BODY_PX = 13           # 9.5pt @96dpi ≈ 13px，全部字体尺寸以 px 设计值表示
 MIN_HIT = 32           # 可点击控件最小命中高度（px）
@@ -369,6 +369,207 @@ def apply_window_icon(root):
     except Exception:
         pass
     return None
+
+
+# ------------------------------------------------ 拖拽接收（ctypes + WM_DROPFILES）
+WM_DROPFILES = 0x0233
+WM_COPYGLOBALDATA = 0x0049
+MSGFLT_ALLOW = 1
+GWLP_WNDPROC = -4
+GA_ROOT = 2
+POLL_MS = 90          # 拖放落点轮询间隔：只查内存队列，不介入消息过程
+
+
+class DropReceiver(object):
+    """纯标准库实现的资源管理器拖放接收器（Windows WM_DROPFILES）。
+
+    Tk 自身不处理 WM_DROPFILES，这里用 ctypes 走原生通道：
+      1) DragAcceptFiles 声明本窗口可接收拖放（拖到窗口上会出现“复制”光标）；
+      2) SetWindowLongPtrW 子类化窗口过程，截获 WM_DROPFILES；
+      3) DragQueryFileW 枚举被拖入的路径，DragFinish 释放句柄；
+      4) 交回 Tk 主循环（after）再改界面，避免在窗口过程里重入 Tk。
+    全部走标准库 ctypes，不引入任何第三方拖拽库。
+    """
+
+    def __init__(self, toplevel, on_drop):
+        self.tk = toplevel
+        self.on_drop = on_drop
+        self.hwnds = []
+        self._olds = {}
+        self._proc = None
+        self._pending = []
+        self._poll_job = None
+        self.enabled = False
+        self.last_error = ""
+        self._ctypes = None
+        if os.name == "nt":
+            try:
+                self._install()
+            except Exception as exc:      # 拖拽是增强能力，失败不阻断启动
+                self.last_error = "%s: %s" % (type(exc).__name__, exc)
+
+    # ---- 安装
+    def _install(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        self._user32 = user32
+        self._shell32 = shell32
+
+        self._WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND,
+                                          ctypes.c_uint, ctypes.c_size_t,
+                                          ctypes.c_ssize_t)
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        if ptr_size == 8 and hasattr(user32, "SetWindowLongPtrW"):
+            self._set_ptr = user32.SetWindowLongPtrW
+            self._get_ptr = user32.GetWindowLongPtrW
+        else:
+            self._set_ptr = user32.SetWindowLongW
+            self._get_ptr = user32.GetWindowLongW
+        self._set_ptr.restype = ctypes.c_ssize_t
+        self._set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        self._get_ptr.restype = ctypes.c_ssize_t
+        self._get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND,
+                                           ctypes.c_uint, ctypes.c_size_t,
+                                           ctypes.c_ssize_t]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, ctypes.c_uint,
+                                          ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+
+        shell32.DragAcceptFiles.restype = None
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        shell32.DragQueryFileW.restype = ctypes.c_uint
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                          ctypes.c_wchar_p, ctypes.c_uint]
+        shell32.DragFinish.restype = None
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+
+        self._proc = self._WNDPROC(self._wnd_proc)
+
+        targets = []
+        child = int(self.tk.winfo_id())
+        targets.append(child)
+        try:
+            root = int(user32.GetAncestor(wintypes.HWND(child), GA_ROOT) or 0)
+        except Exception:
+            root = 0
+        if root and root != child:        # 包装窗口（含标题栏）也接住拖放
+            targets.append(root)
+
+        for hwnd in targets:
+            try:
+                shell32.DragAcceptFiles(wintypes.HWND(hwnd), True)
+            except Exception:
+                pass
+            try:
+                self._allow(hwnd)
+            except Exception:
+                pass
+            try:
+                old = self._set_ptr(wintypes.HWND(hwnd), GWLP_WNDPROC,
+                                    ctypes.cast(self._proc, ctypes.c_void_p))
+            except Exception as exc:
+                self.last_error = "子类化窗口过程失败：%s" % exc
+                old = 0
+            if old:
+                self._olds[hwnd] = int(old)
+                if hwnd not in self.hwnds:
+                    self.hwnds.append(hwnd)
+
+        self.enabled = bool(self._olds)
+        if not self.enabled and not self.last_error:
+            self.last_error = "窗口过程子类化未生效"
+        if self.enabled:
+            self._start_poll()
+
+    def _allow(self, hwnd):
+        """放行 WM_DROPFILES（提权场景下资源管理器为低权限进程时必需）。"""
+        ctypes = self._ctypes
+
+        class _ChangeFilterStruct(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("ExtStatus", ctypes.c_uint)]
+
+        api = self._user32.ChangeWindowMessageFilterEx
+        api.restype = ctypes.c_int
+        api.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+                        ctypes.c_void_p]
+        for msg in (WM_DROPFILES, WM_COPYGLOBALDATA):
+            info = _ChangeFilterStruct()
+            info.cbSize = ctypes.sizeof(_ChangeFilterStruct)
+            api(ctypes.c_void_p(hwnd), msg, MSGFLT_ALLOW, ctypes.byref(info))
+
+    # ---- 消息处理
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        ctypes = self._ctypes
+        if msg == WM_DROPFILES:
+            paths = []
+            try:
+                paths = self._drop_paths(wparam)
+            except Exception as exc:
+                self.last_error = "解析拖入路径失败：%s" % exc
+            finally:
+                try:
+                    self._shell32.DragFinish(ctypes.c_void_p(wparam))
+                except Exception:
+                    pass
+            if paths:
+                try:
+                    self._enqueue(paths)
+                except Exception as exc:
+                    self.last_error = "处理拖入失败：%s" % exc
+            return 0
+        old = self._olds.get(int(hwnd or 0))
+        try:
+            if old:
+                return self._user32.CallWindowProcW(ctypes.c_void_p(old), hwnd,
+                                                    msg, wparam, lparam)
+            return self._user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        except Exception:
+            return 0
+
+    def _drop_paths(self, hdrop):
+        ctypes = self._ctypes
+        hp = ctypes.c_void_p(hdrop)
+        total = int(self._shell32.DragQueryFileW(hp, 0xFFFFFFFF, None, 0) or 0)
+        out = []
+        for idx in range(total):
+            ln = int(self._shell32.DragQueryFileW(hp, idx, None, 0) or 0)
+            if ln <= 0:
+                continue
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            if self._shell32.DragQueryFileW(hp, idx, buf, ln + 1) and buf.value:
+                out.append(buf.value)
+        return out
+
+    def _enqueue(self, paths):
+        # 窗口过程运行在 Tk 的消息派发内部，此处只入队、绝不触碰 Tk，
+        # 由 after 轮询在主循环安全上下文里更新界面（避免重入 Tcl 崩溃）。
+        self._pending.append(list(paths))
+
+    def _start_poll(self):
+        if self._poll_job is None:
+            try:
+                self._poll_job = self.tk.after(POLL_MS, self._poll)
+            except Exception:
+                self._poll_job = None
+
+    def _poll(self):
+        self._poll_job = None
+        while self._pending:
+            batch = self._pending.pop(0)
+            try:
+                self.on_drop(batch)
+            except Exception as exc:
+                self.last_error = "拖入回调失败：%s" % exc
+        self._start_poll()
 
 
 def draw_power_badge(cv, x, y, size, tags=()):
@@ -825,14 +1026,24 @@ class Btn(tk.Canvas):
             # 次级块同样带 1px 内高光，避免纯色块生硬
             self.create_line(x1 + self._radius, y1 + 1, x2 - self._radius, y1 + 1,
                              fill="#FFFDF7")
-        self.create_text(w / 2.0, h / 2.0, text=self._text, fill=c["fg"],
+        # v3.6.1：宽度不足时省略号截断，文字不越界、不与相邻按钮粘连
+        txt = self._text
+        try:
+            f = self.fnt()
+            if f.measure(txt) > (w - 8):
+                while txt and f.measure(txt + "…") > (w - 8):
+                    txt = txt[:-1]
+                txt = (txt + "…") if txt else ""
+        except Exception:
+            pass
+        self.create_text(w / 2.0, h / 2.0, text=txt, fill=c["fg"],
                          font=self._font)
         # pressed：金色压深 + 内环 + 文字下移 1px，形成按下的实体反馈
         if self._pressed and self._state == "normal":
             self.create_polygon(rrect(x1, y1, x2, y2, self._radius), smooth=True,
                                 fill=mix(GOLD_T11, GOLD, 0.16),
                                 outline=GOLD_RING, width=1)
-            self.create_text(w / 2.0, h / 2.0 + 1, text=self._text,
+            self.create_text(w / 2.0, h / 2.0 + 1, text=txt,
                              fill=c["fg"], font=self._font)
 
     def _on_enter(self, _e):
@@ -992,6 +1203,23 @@ class ListView(tk.Canvas):
         self.header_h = max(15, int(round(h * 0.72)))
         self.redraw()
 
+    def set_column_width(self, key, w):
+        """v3.6.1：按档位改写固定列宽，立即重绘，避免窄档列间文字互相覆盖。"""
+        changed = False
+        for c in self.columns:
+            if c.get("key") != key:
+                continue
+            if w:
+                if c.get("w") != int(w):
+                    c["w"] = int(w)
+                    changed = True
+            elif c.get("w"):
+                c.pop("w", None)
+                changed = True
+        if changed:
+            self.redraw()
+        return changed
+
     def _visible_count(self):
         h = self.winfo_height() - self.header_h
         return max(1, int(h // max(1, self.row_h)))
@@ -1117,7 +1345,11 @@ class ListView(tk.Canvas):
                 val = row.get(key, "")
                 if kind == "badge":
                     txt = str(val)
-                    bw = f_badge.measure(txt) + 14
+                    # v3.6.1：徽标宽度不得超过本列宽，避免越界压到右侧路径文字
+                    bw_max = max(14.0, (sx2 - sx1) - 4)
+                    bw = min(f_badge.measure(txt) + 14, bw_max)
+                    if f_badge.measure(txt) + 14 > bw_max:
+                        txt = self._ellipsis(f_badge, txt, max(6, bw - 10))
                     bh = min(max(15, self.row_h - 11), 18)
                     bx1 = sx1 + 2
                     # 徽标：#FBF5E8 底 + 1px hairline
@@ -1894,6 +2126,9 @@ class App(tk.Tk):
         self._launch_queue = []
         self._launch_index = 0
         self._launch_group = ""
+        self._drop_overlay = None
+        self._drop_job = None
+        self.dragdrop = None
 
         self.title("%s v%s" % (APP_NAME, APP_VERSION))
         self.configure(bg=PAGE)
@@ -1907,6 +2142,7 @@ class App(tk.Tk):
         self._build_bottom()
         self._build_center()
         self._bind_keys()
+        self._init_drop()
 
         self.refresh_groups()
         self._update_counter()
@@ -1965,6 +2201,19 @@ class App(tk.Tk):
         if getattr(self, "_metric_box", None) is not None and \
                 getattr(self, "_metric_cols", 0) != want_cols:
             self._build_metrics(want_cols)
+        # v3.6.1：启动项列表按档位重排列宽。窄档收紧「路径」列，把宽度让给
+        # 「名称」弹性列，避免固定列相加后弹性列被挤没、列间文字互相覆盖。
+        lst = getattr(self, "lst_items", None)
+        if lst is not None:
+            if compact:
+                widths = {"status": self.s(22), "type": self.s(64),
+                          "path": self.s(144)}
+            else:
+                widths = {"status": self.s(24), "type": self.s(62),
+                          "path": self.s(230)}
+            for key, wv in widths.items():
+                lst.set_column_width(key, wv)
+        self._sync_drop_hint_wrap()
 
     def s(self, v):
         return int(round(v * self._scale))
@@ -2179,7 +2428,8 @@ class App(tk.Tk):
         ab = card_a.body
         Overline(ab, "add", "添加启动项", hint="SELECT TYPE",
                  parent_bg=CARD).pack(fill="x")
-        grid = CellGrid(ab, 2, 2, parent_bg=CARD, min_h=MIN_HIT)
+        # v3.6.1：行高 = 最小命中区 + 上下各 1px 内边距，按钮实体始终 >= 32px
+        grid = CellGrid(ab, 2, 2, parent_bg=CARD, min_h=MIN_HIT + self.s(2))
         grid.pack(fill="x", pady=(self.s(2), self.s(5)))
         specs = [("程序", self.add_files), ("文件", self.add_files),
                  ("文件夹", self.add_folder), ("网址", self.add_url)]
@@ -2188,8 +2438,73 @@ class App(tk.Tk):
                     height=MIN_HIT, width=self.s(96), parent_bg=CARD)
             b.pack(fill="both", expand=True, padx=self.s(1),
                    pady=self.s(1))
-        tk.Label(ab, text="选中分组后添加，支持多选文件", bg=CARD, fg=INK3,
-                 font="FBodySm", anchor="w").pack(fill="x")
+        # v3.6.1：两条提示放进独立栅格框，行高按「行数 × 行距」显式预留。
+        # pack 流式布局在窄档折行后会把末行压成半行（曾出现两行文字互相压盖）。
+        hint_box = tk.Frame(ab, bg=CARD)
+        hint_box.pack(fill="x")
+        hint_box.grid_columnconfigure(0, weight=1)
+        self._hint_box = hint_box
+        self._add_card = card_a
+        self._in_hint_sync = False
+        self.lbl_add_hint = tk.Label(hint_box, text="选中分组后添加，支持多选文件",
+                                     bg=CARD, fg=INK3, font="FBodySm",
+                                     anchor="w", justify="left")
+        self.lbl_add_hint.grid(row=0, column=0, sticky="we")
+        # v3.6：提示可直接从资源管理器拖入（拖拽为主要交互之一）
+        self.lbl_drop_hint = tk.Label(hint_box, text="或直接拖入程序、文件、文件夹",
+                                      bg=CARD, fg=GOLD_D1, font="FBodySm",
+                                      anchor="w", justify="left")
+        self.lbl_drop_hint.grid(row=1, column=0, sticky="we",
+                                pady=(self.s(1), 0))
+        ab.bind("<Configure>", self._sync_drop_hint_wrap, add="+")
+        self.after(0, self._sync_drop_hint_wrap)
+
+    def _hint_line_count(self, text, maxw):
+        """v3.6.1：按 FBodySm 实测宽度估算折行行数，让预留高度等于实际行数。"""
+        try:
+            f = tkfont.Font(font="FBodySm")
+            maxw = max(1, int(maxw))
+            lines = 0
+            for seg in str(text).split("\n"):
+                need = f.measure(seg)
+                lines += max(1, int((need + maxw - 1) // maxw))
+            return max(1, lines)
+        except Exception:
+            return 1
+
+    def _sync_drop_hint_wrap(self, event=None):
+        """窄栏（1024x700 紧凑档）自动折行 + 显式预留行高：提示不溢出、不互相压盖。"""
+        box = getattr(self, "_hint_box", None)
+        lbl = getattr(self, "lbl_drop_hint", None)
+        if box is None or lbl is None or getattr(self, "_in_hint_sync", False):
+            return
+        self._in_hint_sync = True
+        try:
+            # 事件宽度优先：Configure 触发瞬间 box 自身尺寸尚未传播，读 winfo_width 会滞后一档
+            w = getattr(event, "width", 0) if event is not None else 0
+            if not w or w <= 1:
+                w = box.winfo_width()
+            if w <= 1:
+                w = box.winfo_reqwidth()
+            if w <= 1:
+                return
+            wrap = max(self.s(96), w - self.s(4))
+            f = tkfont.Font(font="FBodySm")
+            ls = max(1, f.metrics("linespace"))
+            for row, lb in ((0, getattr(self, "lbl_add_hint", None)), (1, lbl)):
+                if lb is None:
+                    continue
+                lines = self._hint_line_count(lb.cget("text"), wrap)
+                lb.configure(wraplength=wrap, height=lines)
+                # 行高显式预留：不受 pack 压缩影响，杜绝半行压盖
+                box.grid_rowconfigure(row, minsize=ls * lines + self.s(2))
+            card = getattr(self, "_add_card", None)
+            if card is not None:
+                card._resync()
+        except Exception:
+            pass
+        finally:
+            self._in_hint_sync = False
 
     # ---- 中栏
     def _build_middle(self):
@@ -2233,7 +2548,7 @@ class App(tk.Tk):
                      {"key": "path", "title": "路径", "w": self.s(230),
                       "kind": "mono"}],
             row_height=max(self.s(24), self._px_body + self.s(10)),
-            empty_text="当前分组还没有启动项\n使用左栏「添加启动项」加入程序、文件、文件夹或网址",
+            empty_text="当前分组还没有启动项\n使用左栏「添加启动项」，也可把文件拖到这里",
             on_open=lambda i: self._open_index(i),
             on_menu=self._on_item_menu,
             on_select=lambda idx: None, app=self)
@@ -2573,10 +2888,11 @@ class App(tk.Tk):
         self.set_current_group(self.cfg["groups"][0]["name"])
         return self.current_group()
 
-    def _add_items(self, paths):
+    def _add_items(self, paths, via="button"):
+        """把路径批量加入当前分组，返回实际新增数量。via="drop" 表示来自拖拽。"""
         g = self._ensure_group()
         if not g:
-            return
+            return 0
         exist = {(it.get("path") or "").lower() for it in g.get("items") or []}
         added = 0
         for p in paths:
@@ -2592,10 +2908,112 @@ class App(tk.Tk):
         self.save()
         self.refresh_groups()
         self.refresh_items()
+        verb = "拖入" if via == "drop" else "添加"
         if added:
-            self.set_status("已添加 %d 个项目到「%s」" % (added, g["name"]), "ok")
+            self.set_status("已%s %d 个项目到「%s」" % (verb, added, g["name"]), "ok")
         else:
             self.set_status("没有新增项目（可能已存在）", "warn")
+        if via == "drop" and added:
+            self._reveal_new_items(added)
+        return added
+
+    def _reveal_new_items(self, added):
+        """拖入后把新条目滚动可见并高亮，让用户立刻看到结果。"""
+        try:
+            lst = self.lst_items
+            total = len(lst.rows)
+            if not total:
+                return
+            vis = lst._visible_count()
+            lst.offset = max(0, total - max(1, min(vis, total)))
+            lst.sel = set(range(max(0, total - added), total))
+            lst._clamp()
+            lst.redraw()
+        except Exception:
+            pass
+
+    # ---------------- 拖拽添加（资源管理器 → 启动项）
+    def _init_drop(self):
+        """安装原生拖放接收器；失败只记录，不影响其它功能。"""
+        try:
+            self.dragdrop = DropReceiver(self, self._on_files_dropped)
+        except Exception as exc:
+            self.dragdrop = None
+            self._drop_error = "%s: %s" % (type(exc).__name__, exc)
+
+    def drop_ready(self):
+        return bool(self.dragdrop and getattr(self.dragdrop, "enabled", False))
+
+    def _on_files_dropped(self, paths):
+        """拖入回调：全部加入当前选中分组（程序 / 文件 / 文件夹一视同仁）。"""
+        items = []
+        seen = set()
+        for raw in paths or []:
+            p = (raw or "").strip().strip('"')
+            if not p:
+                continue
+            key = p.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(p)
+        if not items:
+            return 0
+        try:
+            if self.state() == "iconic":
+                self.deiconify()
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+        g = self._ensure_group()
+        if not g:
+            self.set_status("拖入失败：请先新建一个分组", "warn")
+            self._flash_drop_feedback("没有可用分组\n请先在左栏新建分组", ok=False)
+            return 0
+        name = g.get("name") or ""
+        added = self._add_items(items, via="drop")
+        if added:
+            self._flash_drop_feedback("已拖入 %d 项\n→ 「%s」" % (added, name), ok=True)
+        else:
+            self._flash_drop_feedback("%d 项已在「%s」中" % (len(items), name),
+                                      ok=False)
+        return added
+
+    def _flash_drop_feedback(self, text, ok=True):
+        """拖入后的可见反馈：在启动项列表上浮一层描边提示，1.4 秒后自动收起。"""
+        try:
+            self._close_drop_feedback()
+            lst = self.lst_items
+            host = lst.master
+            w = max(80, lst.winfo_width())
+            h = max(40, lst.winfo_height())
+            fr = tk.Frame(host, bg=CARD, bd=0, highlightthickness=2,
+                          highlightbackground=(GOLD if ok else RED))
+            fr.place(x=lst.winfo_x(), y=lst.winfo_y(), width=w, height=h)
+            tk.Label(fr, text=text, bg=CARD, fg=(GOLD_D1 if ok else RED),
+                     font="FTitle", justify="center").place(
+                relx=0.5, rely=0.5, anchor="center")
+            fr.lift()
+            self._drop_overlay = fr
+            self._drop_job = self.after(1400, self._close_drop_feedback)
+        except Exception:
+            pass
+
+    def _close_drop_feedback(self):
+        if self._drop_job is not None:
+            try:
+                self.after_cancel(self._drop_job)
+            except Exception:
+                pass
+            self._drop_job = None
+        fr = self._drop_overlay
+        self._drop_overlay = None
+        if fr is not None:
+            try:
+                fr.destroy()
+            except Exception:
+                pass
 
     def add_files(self):
         paths = filedialog.askopenfilenames(title="选择程序或文件")
