@@ -1,0 +1,30 @@
+[package]
+name = "quick-launcher"
+version = "3.7.0"
+edition = "2021"
+description = "一键启动器 QuickLauncher v3.7.0：分组管理 / 一键瞬时启动 / 拖放添加"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[bin]]
+name = "quick_launcher"
+path = "src/main.rs"
